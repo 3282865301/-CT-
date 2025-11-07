@@ -1,0 +1,163 @@
+#include <math.h>
+#include "ap_axi_sdata.h"
+#include "hls_stream.h"
+
+#define NUM_RAYS 16384
+#define NUM_TRIANGLES 20
+
+typedef ap_axis<32, 2, 5, 6> transPkt;
+
+union fp_int {
+    int i;
+    float fp;
+};
+
+struct Ray {
+    float orig_x, orig_y, orig_z;
+    float dir_x, dir_y, dir_z;
+};
+
+struct Triangle {
+    float v0_x, v0_y, v0_z;
+    float v1_x, v1_y, v1_z;
+    float v2_x, v2_y, v2_z;
+};
+
+struct IntersectionResult {
+    float normal_x, normal_y, normal_z;
+    bool valid;
+};
+
+// 简化的相交测试
+IntersectionResult simpleIntersect(Ray ray, Triangle tri) {
+    #pragma HLS INLINE
+    
+    IntersectionResult result = {0, 0, 0, false};
+    
+    float e1x = tri.v1_x - tri.v0_x;
+    float e1y = tri.v1_y - tri.v0_y;
+    float e1z = tri.v1_z - tri.v0_z;
+    
+    float e2x = tri.v2_x - tri.v0_x;
+    float e2y = tri.v2_y - tri.v0_y;
+    float e2z = tri.v2_z - tri.v0_z;
+    
+    float hx = ray.dir_y * e2z - ray.dir_z * e2y;
+    float hy = ray.dir_z * e2x - ray.dir_x * e2z;
+    float hz = ray.dir_x * e2y - ray.dir_y * e2x;
+    
+    float a = e1x * hx + e1y * hy + e1z * hz;
+    
+    if (a > -1e-6f && a < 1e-6f) return result;
+    
+    float f = 1.0f / a;
+    float sx = ray.orig_x - tri.v0_x;
+    float sy = ray.orig_y - tri.v0_y;
+    float sz = ray.orig_z - tri.v0_z;
+    
+    float u = f * (sx * hx + sy * hy + sz * hz);
+    if (u < 0.0f || u > 1.0f) return result;
+    
+    float qx = sy * e1z - sz * e1y;
+    float qy = sz * e1x - sx * e1z;
+    float qz = sx * e1y - sy * e1x;
+    
+    float v = f * (ray.dir_x * qx + ray.dir_y * qy + ray.dir_z * qz);
+    if (v < 0.0f || u + v > 1.0f) return result;
+    
+    float t = f * (e2x * qx + e2y * qy + e2z * qz);
+    
+    if (t > 1e-6f) {
+        float nx = e1y * e2z - e1z * e2y;
+        float ny = e1z * e2x - e1x * e2z;
+        float nz = e1x * e2y - e1y * e2x;
+        
+        // 快速归一化
+        float inv_len = 1.0f / sqrt(nx * nx + ny * ny + nz * nz);
+        result.normal_x = nx * inv_len;
+        result.normal_y = ny * inv_len;
+        result.normal_z = nz * inv_len;
+        result.valid = true;
+    }
+    
+    return result;
+}
+
+void ray_intersect_v2(hls::stream<transPkt> &input, hls::stream<transPkt> &output) {
+    #pragma HLS INTERFACE ap_ctrl_none port=return
+    #pragma HLS INTERFACE axis port=input
+    #pragma HLS INTERFACE axis port=output
+    
+    fp_int data_conv;
+    transPkt pkt;
+    
+    Ray rays[NUM_RAYS];
+    
+    // 批量读取所有光线
+    LOAD_RAYS: for (int i = 0; i < NUM_RAYS; i++) {
+        #pragma HLS PIPELINE II=1
+        Ray ray;
+        for (int j = 0; j < 6; j++) {
+            pkt = input.read();
+            data_conv.i = pkt.data;
+            if (j == 0) ray.orig_x = data_conv.fp;
+            else if (j == 1) ray.orig_y = data_conv.fp;
+            else if (j == 2) ray.orig_z = data_conv.fp;
+            else if (j == 3) ray.dir_x = data_conv.fp;
+            else if (j == 4) ray.dir_y = data_conv.fp;
+            else ray.dir_z = data_conv.fp;
+        }
+        rays[i] = ray;
+    }
+    
+    // 处理每条光线
+    PROCESS_EACH_RAY: for (int ray_id = 0; ray_id < NUM_RAYS; ray_id++) {
+        #pragma HLS PIPELINE II=1
+        
+        float best_normal_x = 0.0f;
+        float best_normal_y = 0.0f;
+        float best_normal_z = 0.0f;
+        float min_t = 1e9f;
+        
+        // 检查所有三角形
+        CHECK_TRIANGLES: for (int tri_id = 0; tri_id < NUM_TRIANGLES; tri_id++) {
+            Triangle tri;
+            
+            // 读取三角形
+            for (int v = 0; v < 3; v++) {
+                for (int c = 0; c < 3; c++) {
+                    pkt = input.read();
+                    data_conv.i = pkt.data;
+                    if (v == 0 && c == 0) tri.v0_x = data_conv.fp;
+                    else if (v == 0 && c == 1) tri.v0_y = data_conv.fp;
+                    else if (v == 0 && c == 2) tri.v0_z = data_conv.fp;
+                    else if (v == 1 && c == 0) tri.v1_x = data_conv.fp;
+                    else if (v == 1 && c == 1) tri.v1_y = data_conv.fp;
+                    else if (v == 1 && c == 2) tri.v1_z = data_conv.fp;
+                    else if (v == 2 && c == 0) tri.v2_x = data_conv.fp;
+                    else if (v == 2 && c == 1) tri.v2_y = data_conv.fp;
+                    else tri.v2_z = data_conv.fp;
+                }
+            }
+            
+            IntersectionResult hit = simpleIntersect(rays[ray_id], tri);
+            if (hit.valid) {
+                best_normal_x = hit.normal_x;
+                best_normal_y = hit.normal_y;
+                best_normal_z = hit.normal_z;
+            }
+        }
+        
+        // 输出法向量
+        for (int comp = 0; comp < 3; comp++) {
+            #pragma HLS PIPELINE II=1
+            if (comp == 0) data_conv.fp = best_normal_x;
+            else if (comp == 1) data_conv.fp = best_normal_y;
+            else data_conv.fp = best_normal_z;
+            
+            pkt.data = data_conv.i;
+            pkt.last = (ray_id == NUM_RAYS - 1 && comp == 2) ? 1 : 0;
+            output.write(pkt);
+        }
+    }
+}

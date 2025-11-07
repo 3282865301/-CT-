@@ -1,0 +1,140 @@
+#include <math.h>
+#include "ap_axi_sdata.h"
+#include "hls_stream.h"
+
+#define NUM_RAYS 16384
+#define NUM_TRIANGLES_PER_RAY 20
+
+typedef ap_axis<32, 2, 5, 6> transPkt;
+
+union fp_int {
+    int i;
+    float fp;
+};
+
+struct Vec3 {
+    float x, y, z;
+};
+
+// 优化的向量归一化
+Vec3 fast_normalize(const Vec3 &v) {
+    #pragma HLS INLINE
+    float inv_length = 1.0f / sqrt(v.x * v.x + v.y * v.y + v.z * v.z);
+    return {v.x * inv_length, v.y * inv_length, v.z * inv_length};
+}
+
+// 优化的相交测试，减少除法操作
+bool optimizedRayTriangleTest(const Vec3 &orig, const Vec3 &dir, 
+                            const Vec3 &v0, const Vec3 &v1, const Vec3 &v2, 
+                            float &t, Vec3 &norm) {
+    #pragma HLS INLINE
+    
+    Vec3 e1 = {v1.x - v0.x, v1.y - v0.y, v1.z - v0.z};
+    Vec3 e2 = {v2.x - v0.x, v2.y - v0.y, v2.z - v0.z};
+    
+    Vec3 pvec = {dir.y * e2.z - dir.z * e2.y, 
+                 dir.z * e2.x - dir.x * e2.z, 
+                 dir.x * e2.y - dir.y * e2.x};
+                 
+    float det = e1.x * pvec.x + e1.y * pvec.y + e1.z * pvec.z;
+    
+    if (det < 1e-6f && det > -1e-6f) return false;
+    
+    float inv_det = 1.0f / det;
+    Vec3 tvec = {orig.x - v0.x, orig.y - v0.y, orig.z - v0.z};
+    
+    float u = (tvec.x * pvec.x + tvec.y * pvec.y + tvec.z * pvec.z) * inv_det;
+    if (u < 0.0f || u > 1.0f) return false;
+    
+    Vec3 qvec = {tvec.y * e1.z - tvec.z * e1.y,
+                 tvec.z * e1.x - tvec.x * e1.z,
+                 tvec.x * e1.y - tvec.y * e1.x};
+                 
+    float v = (dir.x * qvec.x + dir.y * qvec.y + dir.z * qvec.z) * inv_det;
+    if (v < 0.0f || u + v > 1.0f) return false;
+    
+    t = (e2.x * qvec.x + e2.y * qvec.y + e2.z * qvec.z) * inv_det;
+    
+    if (t > 1e-6f) {
+        norm = {e1.y * e2.z - e1.z * e2.y,
+                e1.z * e2.x - e1.x * e2.z,
+                e1.x * e2.y - e1.y * e2.x};
+        return true;
+    }
+    
+    return false;
+}
+
+void ray_intersect_v1(hls::stream<transPkt> &input_stream, hls::stream<transPkt> &output_stream) {
+    #pragma HLS INTERFACE ap_ctrl_none port=return
+    #pragma HLS INTERFACE axis port=input_stream
+    #pragma HLS INTERFACE axis port=output_stream
+    
+    fp_int converter;
+    transPkt packet;
+    
+    Vec3 ray_origins[NUM_RAYS];
+    Vec3 ray_dirs[NUM_RAYS];
+    
+    // 读取光线数据
+    READ_RAYS: for (int ray_idx = 0; ray_idx < NUM_RAYS; ray_idx++) {
+        #pragma HLS PIPELINE II=1
+        for (int comp = 0; comp < 6; comp++) {
+            packet = input_stream.read();
+            converter.i = packet.data;
+            if (comp == 0) ray_origins[ray_idx].x = converter.fp;
+            else if (comp == 1) ray_origins[ray_idx].y = converter.fp;
+            else if (comp == 2) ray_origins[ray_idx].z = converter.fp;
+            else if (comp == 3) ray_dirs[ray_idx].x = converter.fp;
+            else if (comp == 4) ray_dirs[ray_idx].y = converter.fp;
+            else ray_dirs[ray_idx].z = converter.fp;
+        }
+    }
+    
+    // 处理每条光线
+    PROCESS_RAYS: for (int ray_idx = 0; ray_idx < NUM_RAYS; ray_idx++) {
+        float min_distance = 1e9f;
+        Vec3 hit_normal = {0.0f, 0.0f, 0.0f};
+        
+        // 处理当前光线的三角形
+        PROCESS_TRIANGLES: for (int tri_idx = 0; tri_idx < NUM_TRIANGLES_PER_RAY; tri_idx++) {
+            Vec3 triangle[3];
+            
+            // 读取三角形数据
+            READ_TRIANGLE: for (int vertex = 0; vertex < 3; vertex++) {
+                for (int comp = 0; comp < 3; comp++) {
+                    #pragma HLS PIPELINE II=1
+                    packet = input_stream.read();
+                    converter.i = packet.data;
+                    if (comp == 0) triangle[vertex].x = converter.fp;
+                    else if (comp == 1) triangle[vertex].y = converter.fp;
+                    else triangle[vertex].z = converter.fp;
+                }
+            }
+            
+            // 相交测试
+            float intersect_t;
+            Vec3 current_normal;
+            if (optimizedRayTriangleTest(ray_origins[ray_idx], ray_dirs[ray_idx],
+                                       triangle[0], triangle[1], triangle[2],
+                                       intersect_t, current_normal)) {
+                if (intersect_t < min_distance) {
+                    min_distance = intersect_t;
+                    hit_normal = fast_normalize(current_normal);
+                }
+            }
+        }
+        
+        // 输出结果
+        OUTPUT_RESULT: for (int comp = 0; comp < 3; comp++) {
+            #pragma HLS PIPELINE II=1
+            if (comp == 0) converter.fp = hit_normal.x;
+            else if (comp == 1) converter.fp = hit_normal.y;
+            else converter.fp = hit_normal.z;
+            
+            packet.data = converter.i;
+            packet.last = (ray_idx == NUM_RAYS - 1 && comp == 2) ? 1 : 0;
+            output_stream.write(packet);
+        }
+    }
+}

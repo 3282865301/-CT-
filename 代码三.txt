@@ -1,0 +1,163 @@
+#include <math.h>
+#include "ap_axi_sdata.h"
+#include "hls_stream.h"
+
+#define NUM_RAYS 16384
+#define MAX_TRIANGLES 20
+
+typedef ap_axis<32, 2, 5, 6> transPkt;
+
+union float_int {
+    int int_val;
+    float float_val;
+};
+
+struct Vector3D {
+    #pragma HLS AGGREGATE
+    float x, y, z;
+};
+
+struct RayData {
+    #pragma HLS AGGREGATE
+    Vector3D origin;
+    Vector3D direction;
+};
+
+struct TriangleData {
+    #pragma HLS AGGREGATE
+    Vector3D vertices[3];
+};
+
+// 预计算的相交测试
+bool computeIntersection(const Vector3D &ray_orig, const Vector3D &ray_dir,
+                        const TriangleData &triangle, Vector3D &out_normal) {
+    #pragma HLS INLINE
+    
+    const Vector3D &v0 = triangle.vertices[0];
+    const Vector3D &v1 = triangle.vertices[1];
+    const Vector3D &v2 = triangle.vertices[2];
+    
+    Vector3D edge1 = {v1.x - v0.x, v1.y - v0.y, v1.z - v0.z};
+    Vector3D edge2 = {v2.x - v0.x, v2.y - v0.y, v2.z - v0.z};
+    
+    Vector3D cross_vec = {
+        ray_dir.y * edge2.z - ray_dir.z * edge2.y,
+        ray_dir.z * edge2.x - ray_dir.x * edge2.z,
+        ray_dir.x * edge2.y - ray_dir.y * edge2.x
+    };
+    
+    float determinant = edge1.x * cross_vec.x + edge1.y * cross_vec.y + edge1.z * cross_vec.z;
+    
+    if (determinant > -1e-6f && determinant < 1e-6f) return false;
+    
+    float inv_det = 1.0f / determinant;
+    Vector3D diff_vec = {ray_orig.x - v0.x, ray_orig.y - v0.y, ray_orig.z - v0.z};
+    
+    float u_param = (diff_vec.x * cross_vec.x + diff_vec.y * cross_vec.y + diff_vec.z * cross_vec.z) * inv_det;
+    if (u_param < 0.0f || u_param > 1.0f) return false;
+    
+    Vector3D cross_vec2 = {
+        diff_vec.y * edge1.z - diff_vec.z * edge1.y,
+        diff_vec.z * edge1.x - diff_vec.x * edge1.z,
+        diff_vec.x * edge1.y - diff_vec.y * edge1.x
+    };
+    
+    float v_param = (ray_dir.x * cross_vec2.x + ray_dir.y * cross_vec2.y + ray_dir.z * cross_vec2.z) * inv_det;
+    if (v_param < 0.0f || u_param + v_param > 1.0f) return false;
+    
+    float t_val = (edge2.x * cross_vec2.x + edge2.y * cross_vec2.y + edge2.z * cross_vec2.z) * inv_det;
+    
+    if (t_val > 1e-6f) {
+        // 计算表面法向量
+        out_normal.x = edge1.y * edge2.z - edge1.z * edge2.y;
+        out_normal.y = edge1.z * edge2.x - edge1.x * edge2.z;
+        out_normal.z = edge1.x * edge2.y - edge1.y * edge2.x;
+        
+        // 归一化处理
+        float norm_length = sqrt(out_normal.x * out_normal.x + out_normal.y * out_normal.y + out_normal.z * out_normal.z);
+        if (norm_length > 1e-6f) {
+            float inv_norm = 1.0f / norm_length;
+            out_normal.x *= inv_norm;
+            out_normal.y *= inv_norm;
+            out_normal.z *= inv_norm;
+            return true;
+        }
+    }
+    
+    return false;
+}
+
+void ray_triangle_intersect(hls::stream<transPkt> &src, hls::stream<transPkt> &dst) {
+    #pragma HLS INTERFACE ap_ctrl_none port=return
+    #pragma HLS INTERFACE axis port=src
+    #pragma HLS INTERFACE axis port=dst
+    
+    float_int converter;
+    transPkt data_packet;
+    
+    RayData ray_buffer[NUM_RAYS];
+    
+    // 阶段1: 加载所有光线数据
+    LOAD_RAY_DATA: for (int ray_index = 0; ray_index < NUM_RAYS; ray_index++) {
+        #pragma HLS PIPELINE II=1
+        RayData current_ray;
+        
+        for (int component = 0; component < 6; component++) {
+            data_packet = src.read();
+            converter.int_val = data_packet.data;
+            
+            switch (component) {
+                case 0: current_ray.origin.x = converter.float_val; break;
+                case 1: current_ray.origin.y = converter.float_val; break;
+                case 2: current_ray.origin.z = converter.float_val; break;
+                case 3: current_ray.direction.x = converter.float_val; break;
+                case 4: current_ray.direction.y = converter.float_val; break;
+                case 5: current_ray.direction.z = converter.float_val; break;
+            }
+        }
+        ray_buffer[ray_index] = current_ray;
+    }
+    
+    // 阶段2: 处理每条光线与对应的三角形
+    PROCESS_RAY_BATCH: for (int ray_idx = 0; ray_idx < NUM_RAYS; ray_idx++) {
+        Vector3D closest_normal = {0.0f, 0.0f, 0.0f};
+        bool found_intersection = false;
+        
+        // 处理当前光线的所有三角形
+        PROCESS_TRIANGLE_SET: for (int tri_idx = 0; tri_idx < MAX_TRIANGLES; tri_idx++) {
+            TriangleData current_triangle;
+            
+            // 读取三角形顶点数据
+            LOAD_TRIANGLE: for (int vertex = 0; vertex < 3; vertex++) {
+                for (int coord = 0; coord < 3; coord++) {
+                    #pragma HLS PIPELINE II=1
+                    data_packet = src.read();
+                    converter.int_val = data_packet.data;
+                    
+                    if (coord == 0) current_triangle.vertices[vertex].x = converter.float_val;
+                    else if (coord == 1) current_triangle.vertices[vertex].y = converter.float_val;
+                    else current_triangle.vertices[vertex].z = converter.float_val;
+                }
+            }
+            
+            Vector3D test_normal;
+            if (computeIntersection(ray_buffer[ray_idx].origin, ray_buffer[ray_idx].direction,
+                                  current_triangle, test_normal)) {
+                closest_normal = test_normal;
+                found_intersection = true;
+            }
+        }
+        
+        // 输出相交结果
+        OUTPUT_NORMAL: for (int comp = 0; comp < 3; comp++) {
+            #pragma HLS PIPELINE II=1
+            if (comp == 0) converter.float_val = closest_normal.x;
+            else if (comp == 1) converter.float_val = closest_normal.y;
+            else converter.float_val = closest_normal.z;
+            
+            data_packet.data = converter.int_val;
+            data_packet.last = (ray_idx == NUM_RAYS - 1 && comp == 2) ? 1 : 0;
+            dst.write(data_packet);
+        }
+    }
+}

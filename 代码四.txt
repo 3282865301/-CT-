@@ -1,0 +1,998 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+上位机控制软件 - 光线追踪数据分析系统
+版本: 2.0
+作者: AI Assistant
+描述: 用于处理和分析FPGA光线追踪数据的完整上位机解决方案
+"""
+
+import sys
+import os
+import time
+import serial
+import serial.tools.list_ports
+import threading
+import queue
+import json
+import logging
+import csv
+from datetime import datetime
+from collections import deque, OrderedDict
+from dataclasses import dataclass
+from typing import List, Dict, Tuple, Optional, Any, Union
+from enum import Enum, IntEnum
+from pathlib import Path
+
+import numpy as np
+import matplotlib.pyplot as plt
+from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg as FigureCanvas
+from matplotlib.backends.backend_qt5agg import NavigationToolbar2QT as NavigationToolbar
+from matplotlib.figure import Figure
+import matplotlib.animation as animation
+
+from PyQt5.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, 
+                             QHBoxLayout, QGridLayout, QGroupBox, QLabel, 
+                             QLineEdit, QPushButton, QComboBox, QCheckBox,
+                             QSpinBox, QDoubleSpinBox, QSlider, QProgressBar,
+                             QTextEdit, QTabWidget, QTableWidget, QTableWidgetItem,
+                             QHeaderView, QSplitter, QFrame, QMessageBox,
+                             QFileDialog, QAction, QMenu, QToolBar, QStatusBar,
+                             QDialog, QDialogButtonBox, QFormLayout, QScrollArea,
+                             QSizePolicy, QTreeWidget, QTreeWidgetItem, QListWidget,
+                             QListWidgetItem, QRadioButton, QButtonGroup)
+from PyQt5.QtCore import Qt, QTimer, QThread, pyqtSignal, pyqtSlot, QSettings, QSize
+from PyQt5.QtGui import QFont, QIcon, QPalette, QColor, QPainter, QPen, QBrush
+
+
+# =============================================================================
+# 配置和常量定义
+# =============================================================================
+
+class DeviceStatus(IntEnum):
+    DISCONNECTED = 0
+    CONNECTING = 1
+    CONNECTED = 2
+    STREAMING = 3
+    ERROR = 4
+
+
+class DataPacketType(IntEnum):
+    RAY_DATA = 0x10
+    TRIANGLE_DATA = 0x20
+    NORMAL_DATA = 0x30
+    STATUS_DATA = 0x40
+    CONFIG_DATA = 0x50
+
+
+@dataclass
+class RayConfig:
+    num_rays: int = 16384
+    triangles_per_ray: int = 20
+    data_format: str = "float32"
+    coordinate_system: str = "right_handed"
+    enable_normalization: bool = True
+    sampling_rate: float = 1000.0
+
+
+@dataclass
+class CommsConfig:
+    port_name: str = "COM1"
+    baud_rate: int = 115200
+    data_bits: int = 8
+    stop_bits: int = 1
+    parity: str = "N"
+    flow_control: bool = False
+    timeout: float = 1.0
+    write_timeout: float = 1.0
+
+
+@dataclass
+class VisualizationConfig:
+    background_color: str = "#2b2b2b"
+    grid_color: str = "#404040"
+    ray_color: str = "#ff6b6b"
+    triangle_color: str = "#4ecdc4"
+    normal_color: str = "#45b7d1"
+    highlight_color: str = "#ffbe0b"
+    point_size: int = 3
+    line_width: float = 1.5
+    enable_antialiasing: bool = True
+    show_coordinate_axes: bool = True
+    show_bounding_box: bool = True
+    auto_rotate: bool = False
+    rotation_speed: float = 0.5
+
+
+# =============================================================================
+# 自定义异常类
+# =============================================================================
+
+class SerialConnectionError(Exception):
+    """串口连接异常"""
+    pass
+
+
+class DataProcessingError(Exception):
+    """数据处理异常"""
+    pass
+
+
+class ConfigurationError(Exception):
+    """配置错误异常"""
+    pass
+
+
+class HardwareTimeoutError(Exception):
+    """硬件超时异常"""
+    pass
+
+
+# =============================================================================
+# 数据模型类
+# =============================================================================
+
+class Vector3D:
+    """三维向量类"""
+    
+    def __init__(self, x: float = 0.0, y: float = 0.0, z: float = 0.0):
+        self.x = float(x)
+        self.y = float(y)
+        self.z = float(z)
+    
+    def __add__(self, other: 'Vector3D') -> 'Vector3D':
+        return Vector3D(self.x + other.x, self.y + other.y, self.z + other.z)
+    
+    def __sub__(self, other: 'Vector3D') -> 'Vector3D':
+        return Vector3D(self.x - other.x, self.y - other.y, self.z - other.z)
+    
+    def __mul__(self, scalar: float) -> 'Vector3D':
+        return Vector3D(self.x * scalar, self.y * scalar, self.z * scalar)
+    
+    def __truediv__(self, scalar: float) -> 'Vector3D':
+        return Vector3D(self.x / scalar, self.y / scalar, self.z / scalar)
+    
+    def dot(self, other: 'Vector3D') -> float:
+        return self.x * other.x + self.y * other.y + self.z * other.z
+    
+    def cross(self, other: 'Vector3D') -> 'Vector3D':
+        return Vector3D(
+            self.y * other.z - self.z * other.y,
+            self.z * other.x - self.x * other.z,
+            self.x * other.y - self.y * other.x
+        )
+    
+    def magnitude(self) -> float:
+        return np.sqrt(self.x**2 + self.y**2 + self.z**2)
+    
+    def normalize(self) -> 'Vector3D':
+        mag = self.magnitude()
+        if mag > 0:
+            return self / mag
+        return Vector3D()
+    
+    def to_array(self) -> np.ndarray:
+        return np.array([self.x, self.y, self.z])
+    
+    def to_list(self) -> List[float]:
+        return [self.x, self.y, self.z]
+    
+    @classmethod
+    def from_array(cls, arr: np.ndarray) -> 'Vector3D':
+        return cls(arr[0], arr[1], arr[2])
+    
+    def __str__(self) -> str:
+        return f"({self.x:.6f}, {self.y:.6f}, {self.z:.6f})"
+    
+    def __repr__(self) -> str:
+        return f"Vector3D({self.x}, {self.y}, {self.z})"
+
+
+class Ray:
+    """光线类"""
+    
+    def __init__(self, origin: Vector3D = None, direction: Vector3D = None):
+        self.origin = origin if origin else Vector3D()
+        self.direction = direction if direction else Vector3D(0, 0, 1)
+        self.direction = self.direction.normalize()
+        self.intersection_points = []
+        self.normals = []
+        self.distances = []
+    
+    def add_intersection(self, point: Vector3D, normal: Vector3D, distance: float):
+        """添加交点信息"""
+        self.intersection_points.append(point)
+        self.normals.append(normal)
+        self.distances.append(distance)
+    
+    def get_closest_intersection(self) -> Tuple[Optional[Vector3D], Optional[Vector3D], float]:
+        """获取最近的交点"""
+        if not self.distances:
+            return None, None, float('inf')
+        
+        min_idx = np.argmin(self.distances)
+        return (self.intersection_points[min_idx], 
+                self.normals[min_idx], 
+                self.distances[min_idx])
+
+
+class Triangle:
+    """三角形类"""
+    
+    def __init__(self, v0: Vector3D = None, v1: Vector3D = None, v2: Vector3D = None):
+        self.vertices = [v0 if v0 else Vector3D(), 
+                        v1 if v1 else Vector3D(1, 0, 0), 
+                        v2 if v2 else Vector3D(0, 1, 0)]
+        self.normal = self.calculate_normal()
+        self.center = self.calculate_center()
+        self.area = self.calculate_area()
+    
+    def calculate_normal(self) -> Vector3D:
+        """计算法向量"""
+        v0, v1, v2 = self.vertices
+        edge1 = v1 - v0
+        edge2 = v2 - v0
+        normal = edge1.cross(edge2)
+        return normal.normalize()
+    
+    def calculate_center(self) -> Vector3D:
+        """计算中心点"""
+        v0, v1, v2 = self.vertices
+        return (v0 + v1 + v2) / 3.0
+    
+    def calculate_area(self) -> float:
+        """计算面积"""
+        v0, v1, v2 = self.vertices
+        edge1 = v1 - v0
+        edge2 = v2 - v0
+        cross_product = edge1.cross(edge2)
+        return 0.5 * cross_product.magnitude()
+    
+    def contains_point(self, point: Vector3D, epsilon: float = 1e-6) -> bool:
+        """判断点是否在三角形内（使用重心坐标）"""
+        v0, v1, v2 = self.vertices
+        
+        # 计算重心坐标
+        v0v1 = v1 - v0
+        v0v2 = v2 - v0
+        v0p = point - v0
+        
+        dot00 = v0v1.dot(v0v1)
+        dot01 = v0v1.dot(v0v2)
+        dot02 = v0v1.dot(v0p)
+        dot11 = v0v2.dot(v0v2)
+        dot12 = v0v2.dot(v0p)
+        
+        inv_denom = 1.0 / (dot00 * dot11 - dot01 * dot01)
+        u = (dot11 * dot02 - dot01 * dot12) * inv_denom
+        v = (dot00 * dot12 - dot01 * dot02) * inv_denom
+        
+        return (u >= -epsilon) and (v >= -epsilon) and (u + v <= 1.0 + epsilon)
+
+
+class BoundingBox:
+    """包围盒类"""
+    
+    def __init__(self):
+        self.min = Vector3D(float('inf'), float('inf'), float('inf'))
+        self.max = Vector3D(float('-inf'), float('-inf'), float('-inf'))
+        self.center = Vector3D()
+        self.extents = Vector3D()
+        self.valid = False
+    
+    def update(self, point: Vector3D):
+        """更新包围盒以包含指定点"""
+        self.min.x = min(self.min.x, point.x)
+        self.min.y = min(self.min.y, point.y)
+        self.min.z = min(self.min.z, point.z)
+        
+        self.max.x = max(self.max.x, point.x)
+        self.max.y = max(self.max.y, point.y)
+        self.max.z = max(self.max.z, point.z)
+        
+        self.valid = True
+        self._recalculate()
+    
+    def expand(self, points: List[Vector3D]):
+        """使用点列表扩展包围盒"""
+        for point in points:
+            self.update(point)
+    
+    def _recalculate(self):
+        """重新计算中心点和范围"""
+        self.center = (self.min + self.max) * 0.5
+        self.extents = self.max - self.min
+    
+    def contains(self, point: Vector3D) -> bool:
+        """判断点是否在包围盒内"""
+        return (self.min.x <= point.x <= self.max.x and
+                self.min.y <= point.y <= self.max.y and
+                self.min.z <= point.z <= self.max.z)
+    
+    def get_corners(self) -> List[Vector3D]:
+        """获取包围盒的八个角点"""
+        return [
+            Vector3D(self.min.x, self.min.y, self.min.z),
+            Vector3D(self.max.x, self.min.y, self.min.z),
+            Vector3D(self.max.x, self.max.y, self.min.z),
+            Vector3D(self.min.x, self.max.y, self.min.z),
+            Vector3D(self.min.x, self.min.y, self.max.z),
+            Vector3D(self.max.x, self.min.y, self.max.z),
+            Vector3D(self.max.x, self.max.y, self.max.z),
+            Vector3D(self.min.x, self.max.y, self.max.z)
+        ]
+
+
+class RayTracingData:
+    """光线追踪数据管理类"""
+    
+    def __init__(self):
+        self.rays = []
+        self.triangles = []
+        self.bounding_box = BoundingBox()
+        self.intersection_count = 0
+        self.average_distance = 0.0
+        self.timestamp = datetime.now()
+        self.metadata = {}
+    
+    def add_ray(self, ray: Ray):
+        """添加光线"""
+        self.rays.append(ray)
+        
+        # 更新包围盒
+        self.bounding_box.update(ray.origin)
+        
+        # 更新统计信息
+        closest_point, normal, distance = ray.get_closest_intersection()
+        if closest_point:
+            self.intersection_count += 1
+            self.bounding_box.update(closest_point)
+    
+    def add_triangle(self, triangle: Triangle):
+        """添加三角形"""
+        self.triangles.append(triangle)
+        
+        # 更新包围盒
+        for vertex in triangle.vertices:
+            self.bounding_box.update(vertex)
+    
+    def calculate_statistics(self) -> Dict[str, Any]:
+        """计算统计数据"""
+        stats = {
+            'total_rays': len(self.rays),
+            'total_triangles': len(self.triangles),
+            'intersection_count': self.intersection_count,
+            'intersection_rate': self.intersection_count / max(len(self.rays), 1),
+            'bounding_box_volume': self.calculate_volume(),
+            'average_ray_length': self.calculate_average_ray_length(),
+            'data_timestamp': self.timestamp
+        }
+        return stats
+    
+    def calculate_volume(self) -> float:
+        """计算包围盒体积"""
+        extents = self.bounding_box.extents
+        return extents.x * extents.y * extents.z
+    
+    def calculate_average_ray_length(self) -> float:
+        """计算平均光线长度"""
+        if not self.rays:
+            return 0.0
+        
+        total_length = 0.0
+        count = 0
+        
+        for ray in self.rays:
+            closest_point, normal, distance = ray.get_closest_intersection()
+            if closest_point:
+                total_length += distance
+                count += 1
+        
+        return total_length / count if count > 0 else 0.0
+    
+    def clear(self):
+        """清除所有数据"""
+        self.rays.clear()
+        self.triangles.clear()
+        self.bounding_box = BoundingBox()
+        self.intersection_count = 0
+        self.average_distance = 0.0
+        self.timestamp = datetime.now()
+        self.metadata.clear()
+
+
+# =============================================================================
+# 串口通信线程
+# =============================================================================
+
+class SerialWorker(QThread):
+    """串口工作线程"""
+    
+    data_received = pyqtSignal(bytes)
+    status_changed = pyqtSignal(str)
+    error_occurred = pyqtSignal(str)
+    
+    def __init__(self, config: CommsConfig):
+        super().__init__()
+        self.config = config
+        self.serial_port = None
+        self.is_running = False
+        self.data_queue = queue.Queue()
+        self.reconnect_attempts = 0
+        self.max_reconnect_attempts = 3
+    
+    def run(self):
+        """线程主循环"""
+        try:
+            self._connect()
+            self._read_loop()
+        except Exception as e:
+            self.error_occurred.emit(f"Serial worker error: {str(e)}")
+        finally:
+            self._disconnect()
+    
+    def _connect(self):
+        """连接串口"""
+        try:
+            self.status_changed.emit("Connecting to serial port...")
+            self.serial_port = serial.Serial(
+                port=self.config.port_name,
+                baudrate=self.config.baud_rate,
+                bytesize=self.config.data_bits,
+                stopbits=self.config.stop_bits,
+                parity=self.config.parity,
+                timeout=self.config.timeout,
+                write_timeout=self.config.write_timeout
+            )
+            
+            if self.serial_port.is_open:
+                self.status_changed.emit("Serial port connected successfully")
+                self.reconnect_attempts = 0
+            else:
+                raise SerialConnectionError("Failed to open serial port")
+                
+        except Exception as e:
+            self.reconnect_attempts += 1
+            if self.reconnect_attempts <= self.max_reconnect_attempts:
+                self.status_changed.emit(f"Reconnection attempt {self.reconnect_attempts}")
+                time.sleep(1)
+                self._connect()
+            else:
+                raise SerialConnectionError(f"Failed to connect after {self.max_reconnect_attempts} attempts: {str(e)}")
+    
+    def _disconnect(self):
+        """断开串口连接"""
+        if self.serial_port and self.serial_port.is_open:
+            self.serial_port.close()
+            self.status_changed.emit("Serial port disconnected")
+    
+    def _read_loop(self):
+        """读取数据循环"""
+        self.is_running = True
+        buffer = bytearray()
+        
+        while self.is_running:
+            try:
+                if self.serial_port and self.serial_port.in_waiting > 0:
+                    data = self.serial_port.read(self.serial_port.in_waiting)
+                    buffer.extend(data)
+                    
+                    # 处理完整的数据包
+                    while len(buffer) >= 4:  # 假设包头为4字节
+                        if self._is_complete_packet(buffer):
+                            packet = self._extract_packet(buffer)
+                            if packet:
+                                self.data_received.emit(packet)
+                
+                # 短暂休眠以减少CPU占用
+                time.sleep(0.001)
+                
+            except Exception as e:
+                self.error_occurred.emit(f"Read loop error: {str(e)}")
+                break
+    
+    def _is_complete_packet(self, buffer: bytearray) -> bool:
+        """检查是否包含完整数据包"""
+        # 简化的包检测逻辑 - 实际应根据协议实现
+        return len(buffer) >= 64  # 假设最小包大小为64字节
+    
+    def _extract_packet(self, buffer: bytearray) -> Optional[bytes]:
+        """从缓冲区提取数据包"""
+        try:
+            # 简化的包提取逻辑
+            packet_size = 64  # 假设固定包大小
+            if len(buffer) >= packet_size:
+                packet = bytes(buffer[:packet_size])
+                del buffer[:packet_size]
+                return packet
+        except Exception as e:
+            self.error_occurred.emit(f"Packet extraction error: {str(e)}")
+        
+        return None
+    
+    def write_data(self, data: bytes):
+        """写入数据到串口"""
+        try:
+            if self.serial_port and self.serial_port.is_open:
+                self.serial_port.write(data)
+                return True
+        except Exception as e:
+            self.error_occurred.emit(f"Write error: {str(e)}")
+        
+        return False
+    
+    def stop(self):
+        """停止线程"""
+        self.is_running = False
+        self.wait(2000)  # 等待2秒
+
+
+# =============================================================================
+# 数据处理线程
+# =============================================================================
+
+class DataProcessor(QThread):
+    """数据处理线程"""
+    
+    processing_complete = pyqtSignal(RayTracingData)
+    progress_updated = pyqtSignal(int)
+    status_message = pyqtSignal(str)
+    
+    def __init__(self):
+        super().__init__()
+        self.data_queue = queue.Queue()
+        self.is_processing = False
+        self.current_data = RayTracingData()
+        self.config = RayConfig()
+    
+    def add_data(self, raw_data: bytes):
+        """添加待处理数据"""
+        self.data_queue.put(raw_data)
+    
+    def run(self):
+        """线程主循环"""
+        self.is_processing = True
+        
+        while self.is_processing:
+            try:
+                if not self.data_queue.empty():
+                    raw_data = self.data_queue.get(timeout=0.1)
+                    self._process_raw_data(raw_data)
+                
+                # 短暂休眠
+                time.sleep(0.001)
+                
+            except queue.Empty:
+                continue
+            except Exception as e:
+                self.status_message.emit(f"Data processing error: {str(e)}")
+    
+    def _process_raw_data(self, raw_data: bytes):
+        """处理原始数据"""
+        try:
+            self.status_message.emit("Processing incoming data...")
+            
+            # 解析数据包
+            rays, triangles = self._parse_data_packet(raw_data)
+            
+            # 创建光线追踪数据
+            for ray_data in rays:
+                origin, direction = ray_data
+                ray = Ray(origin, direction)
+                self.current_data.add_ray(ray)
+            
+            for triangle_data in triangles:
+                v0, v1, v2 = triangle_data
+                triangle = Triangle(v0, v1, v2)
+                self.current_data.add_triangle(triangle)
+            
+            # 发射处理完成信号
+            self.processing_complete.emit(self.current_data)
+            self.progress_updated.emit(100)
+            
+            self.status_message.emit("Data processing completed")
+            
+        except Exception as e:
+            raise DataProcessingError(f"Failed to process raw data: {str(e)}")
+    
+    def _parse_data_packet(self, data: bytes) -> Tuple[List[Tuple[Vector3D, Vector3D]], List[Tuple[Vector3D, Vector3D, Vector3D]]]:
+        """解析数据包"""
+        rays = []
+        triangles = []
+        
+        try:
+            # 简化的数据解析 - 实际应根据FPGA数据格式实现
+            data_size = len(data)
+            expected_size = self.config.num_rays * 6 * 4  # 6个float32 per ray
+            
+            if data_size >= expected_size:
+                # 将字节数据转换为numpy数组
+                array_data = np.frombuffer(data[:expected_size], dtype=np.float32)
+                
+                # 重塑为光线数据
+                ray_data = array_data.reshape(-1, 6)
+                
+                for i in range(min(self.config.num_rays, len(ray_data))):
+                    origin = Vector3D(ray_data[i][0], ray_data[i][1], ray_data[i][2])
+                    direction = Vector3D(ray_data[i][3], ray_data[i][4], ray_data[i][5])
+                    rays.append((origin, direction))
+            
+            # 处理三角形数据（如果有）
+            remaining_data = data[expected_size:]
+            if len(remaining_data) >= self.config.triangles_per_ray * 9 * 4:  # 9个float32 per triangle
+                triangle_data = np.frombuffer(
+                    remaining_data[:self.config.triangles_per_ray * 9 * 4], 
+                    dtype=np.float32
+                ).reshape(-1, 9)
+                
+                for i in range(min(self.config.triangles_per_ray, len(triangle_data))):
+                    v0 = Vector3D(triangle_data[i][0], triangle_data[i][1], triangle_data[i][2])
+                    v1 = Vector3D(triangle_data[i][3], triangle_data[i][4], triangle_data[i][5])
+                    v2 = Vector3D(triangle_data[i][6], triangle_data[i][7], triangle_data[i][8])
+                    triangles.append((v0, v1, v2))
+            
+        except Exception as e:
+            raise DataProcessingError(f"Data parsing error: {str(e)}")
+        
+        return rays, triangles
+    
+    def stop_processing(self):
+        """停止处理"""
+        self.is_processing = False
+        self.wait(1000)
+
+
+# =============================================================================
+# 3D可视化组件
+# =============================================================================
+
+class ThreeDVisualization(FigureCanvas):
+    """3D可视化组件"""
+    
+    def __init__(self, parent=None, width=8, height=6, dpi=100):
+        self.fig = Figure(figsize=(width, height), dpi=dpi)
+        super().__init__(self.fig)
+        
+        self.setParent(parent)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        
+        # 创建3D子图
+        self.ax = self.fig.add_subplot(111, projection='3d')
+        
+        # 初始化配置
+        self.config = VisualizationConfig()
+        self.current_data = None
+        
+        # 初始化图形
+        self._setup_plot()
+        
+        # 动画
+        self.animation = None
+        self.rotation_angle = 0
+    
+    def _setup_plot(self):
+        """设置图形参数"""
+        self.ax.set_xlabel('X Axis')
+        self.ax.set_ylabel('Y Axis')
+        self.ax.set_zlabel('Z Axis')
+        
+        # 设置背景和网格
+        self.ax.set_facecolor(self.config.background_color)
+        self.fig.patch.set_facecolor(self.config.background_color)
+        
+        self.ax.grid(True, color=self.config.grid_color, alpha=0.3)
+        self.ax.xaxis.pane.fill = False
+        self.ax.yaxis.pane.fill = False
+        self.ax.zaxis.pane.fill = False
+        
+        # 设置坐标轴颜色
+        self.ax.xaxis.line.set_color(self.config.grid_color)
+        self.ax.yaxis.line.set_color(self.config.grid_color)
+        self.ax.zaxis.line.set_color(self.config.grid_color)
+        
+        self.ax.tick_params(colors=self.config.grid_color)
+        self.ax.xaxis.label.set_color(self.config.grid_color)
+        self.ax.yaxis.label.set_color(self.config.grid_color)
+        self.ax.zaxis.label.set_color(self.config.grid_color)
+    
+    def update_data(self, data: RayTracingData):
+        """更新数据并重新绘制"""
+        self.current_data = data
+        self._draw_scene()
+    
+    def _draw_scene(self):
+        """绘制场景"""
+        if not self.current_data:
+            return
+        
+        self.ax.clear()
+        self._setup_plot()
+        
+        # 绘制光线
+        self._draw_rays()
+        
+        # 绘制三角形
+        self._draw_triangles()
+        
+        # 绘制交点
+        self._draw_intersections()
+        
+        # 绘制包围盒
+        if self.config.show_bounding_box and self.current_data.bounding_box.valid:
+            self._draw_bounding_box()
+        
+        # 设置坐标轴范围
+        self._set_axis_limits()
+        
+        # 自动旋转
+        if self.config.auto_rotate:
+            self._start_rotation()
+        
+        self.draw()
+    
+    def _draw_rays(self):
+        """绘制光线"""
+        if not self.current_data.rays:
+            return
+        
+        for ray in self.current_data.rays:
+            # 绘制光线起点
+            self.ax.scatter(
+                ray.origin.x, ray.origin.y, ray.origin.z,
+                color=self.config.ray_color,
+                s=self.config.point_size,
+                alpha=0.7
+            )
+            
+            # 绘制光线方向
+            end_point = ray.origin + ray.direction * 2.0  # 缩放方向向量
+            self.ax.plot(
+                [ray.origin.x, end_point.x],
+                [ray.origin.y, end_point.y],
+                [ray.origin.z, end_point.z],
+                color=self.config.ray_color,
+                linewidth=self.config.line_width,
+                alpha=0.6
+            )
+    
+    def _draw_triangles(self):
+        """绘制三角形"""
+        if not self.current_data.triangles:
+            return
+        
+        for triangle in self.current_data.triangles:
+            vertices = triangle.vertices
+            # 绘制三角形面
+            from mpl_toolkits.mplot3d.art3d import Poly3DCollection
+            verts = [[v.to_array() for v in vertices]]
+            triangle_mesh = Poly3DCollection(verts, alpha=0.3, linewidths=1)
+            triangle_mesh.set_facecolor(self.config.triangle_color)
+            triangle_mesh.set_edgecolor(self.config.triangle_color)
+            self.ax.add_collection3d(triangle_mesh)
+            
+            # 绘制法向量
+            center = triangle.center
+            normal_end = center + triangle.normal * 0.5
+            self.ax.plot(
+                [center.x, normal_end.x],
+                [center.y, normal_end.y],
+                [center.z, normal_end.z],
+                color=self.config.normal_color,
+                linewidth=self.config.line_width * 1.5,
+                alpha=0.8
+            )
+    
+    def _draw_intersections(self):
+        """绘制交点"""
+        intersection_points = []
+        
+        for ray in self.current_data.rays:
+            closest_point, normal, distance = ray.get_closest_intersection()
+            if closest_point:
+                intersection_points.append(closest_point)
+                
+                # 绘制交点
+                self.ax.scatter(
+                    closest_point.x, closest_point.y, closest_point.z,
+                    color=self.config.highlight_color,
+                    s=self.config.point_size * 2,
+                    alpha=0.9
+                )
+                
+                # 绘制法向量
+                normal_end = closest_point + normal * 0.3
+                self.ax.plot(
+                    [closest_point.x, normal_end.x],
+                    [closest_point.y, normal_end.y],
+                    [closest_point.z, normal_end.z],
+                    color=self.config.normal_color,
+                    linewidth=self.config.line_width,
+                    alpha=0.7
+                )
+        
+        # 如果有交点，绘制密度图
+        if intersection_points:
+            points_array = np.array([p.to_array() for p in intersection_points])
+            self.ax.scatter(
+                points_array[:, 0], points_array[:, 1], points_array[:, 2],
+                c=points_array[:, 2],  # 使用Z坐标作为颜色
+                cmap='viridis',
+                s=10,
+                alpha=0.5
+            )
+    
+    def _draw_bounding_box(self):
+        """绘制包围盒"""
+        bbox = self.current_data.bounding_box
+        corners = bbox.get_corners()
+        
+        # 定义包围盒的边
+        edges = [
+            [0, 1], [1, 2], [2, 3], [3, 0],  # 底面
+            [4, 5], [5, 6], [6, 7], [7, 4],  # 顶面
+            [0, 4], [1, 5], [2, 6], [3, 7]   # 侧面
+        ]
+        
+        for edge in edges:
+            start, end = corners[edge[0]], corners[edge[1]]
+            self.ax.plot(
+                [start.x, end.x],
+                [start.y, end.y],
+                [start.z, end.z],
+                color=self.config.grid_color,
+                linewidth=1,
+                linestyle='--',
+                alpha=0.5
+            )
+    
+    def _set_axis_limits(self):
+        """设置坐标轴范围"""
+        if self.current_data.bounding_box.valid:
+            bbox = self.current_data.bounding_box
+            margin = 0.1 * max(bbox.extents.x, bbox.extents.y, bbox.extents.z)
+            
+            self.ax.set_xlim(bbox.min.x - margin, bbox.max.x + margin)
+            self.ax.set_ylim(bbox.min.y - margin, bbox.max.y + margin)
+            self.ax.set_zlim(bbox.min.z - margin, bbox.max.z + margin)
+        else:
+            # 默认范围
+            self.ax.set_xlim(-5, 5)
+            self.ax.set_ylim(-5, 5)
+            self.ax.set_zlim(-5, 5)
+    
+    def _start_rotation(self):
+        """开始自动旋转"""
+        if self.animation:
+            self.animation.event_source.stop()
+        
+        def animate(frame):
+            self.ax.view_init(elev=20, azim=self.rotation_angle)
+            self.rotation_angle += self.config.rotation_speed
+            self.draw()
+        
+        self.animation = animation.FuncAnimation(
+            self.fig, animate, frames=None, interval=50, blit=False
+        )
+    
+    def stop_rotation(self):
+        """停止自动旋转"""
+        if self.animation:
+            self.animation.event_source.stop()
+            self.animation = None
+    
+    def save_plot(self, filename: str):
+        """保存图形到文件"""
+        try:
+            self.fig.savefig(filename, dpi=300, bbox_inches='tight', 
+                           facecolor=self.config.background_color)
+            return True
+        except Exception as e:
+            print(f"Failed to save plot: {e}")
+            return False
+
+
+# =============================================================================
+# 主窗口界面
+# =============================================================================
+
+class MainWindow(QMainWindow):
+    """主窗口"""
+    
+    def __init__(self):
+        super().__init__()
+        
+        # 初始化配置
+        self.ray_config = RayConfig()
+        self.comms_config = CommsConfig()
+        self.viz_config = VisualizationConfig()
+        
+        # 初始化数据
+        self.current_data = RayTracingData()
+        self.serial_worker = None
+        self.data_processor = None
+        
+        # 初始化UI
+        self.init_ui()
+        
+        # 加载设置
+        self.load_settings()
+        
+        # 连接信号槽
+        self.connect_signals()
+    
+    def init_ui(self):
+        """初始化用户界面"""
+        self.setWindowTitle("光线追踪数据分析系统 v2.0")
+        self.setGeometry(100, 100, 1600, 900)
+        
+        # 创建中央部件
+        central_widget = QWidget()
+        self.setCentralWidget(central_widget)
+        
+        # 创建主布局
+        main_layout = QHBoxLayout(central_widget)
+        
+        # 创建左侧控制面板
+        control_panel = self.create_control_panel()
+        main_layout.addWidget(control_panel, 1)
+        
+        # 创建右侧可视化区域
+        viz_area = self.create_visualization_area()
+        main_layout.addWidget(viz_area, 3)
+        
+        # 创建菜单栏
+        self.create_menubar()
+        
+        # 创建工具栏
+        self.create_toolbar()
+        
+        # 创建状态栏
+        self.statusBar().showMessage("就绪")
+    
+    def create_control_panel(self) -> QWidget:
+        """创建控制面板"""
+        panel = QWidget()
+        layout = QVBoxLayout(panel)
+        
+        # 通信设置组
+        comms_group = QGroupBox("通信设置")
+        comms_layout = QFormLayout(comms_group)
+        
+        self.port_combo = QComboBox()
+        self.refresh_ports()
+        comms_layout.addRow("串口端口:", self.port_combo)
+        
+        self.baud_combo = QComboBox()
+        self.baud_combo.addItems(["9600", "19200", "38400", "57600", "115200", "230400"])
+        self.baud_combo.setCurrentText("115200")
+        comms_layout.addRow("波特率:", self.baud_combo)
+        
+        self.connect_btn = QPushButton("连接")
+        self.disconnect_btn = QPushButton("断开连接")
+        self.disconnect_btn.setEnabled(False)
+        
+        btn_layout = QHBoxLayout()
+        btn_layout.addWidget(self.connect_btn)
+        btn_layout.addWidget(self.disconnect_btn)
+        comms_layout.addRow(btn_layout)
+        
+        # 光线配置组
+        ray_group = QGroupBox("光线配置")
+        ray_layout = QFormLayout(ray_group)
+        
+        self.ray_count_spin = QSpinBox()
+        self.ray_count_spin.setRange(1, 100000)
+        self.ray_count_spin.setValue(16384)
+        ray_layout.addRow("光线数量:", self.ray_count_spin)
+        
+        self.triangles_per_ray_spin = QSpinBox()
+        self.triangles_per_ray_spin.setRange(1, 100)
+        self.triangles_per_ray_spin.setValue(20)
+        ray_layout.addRow("三角形/光线:", self.triangles_per_ray_spin)
+        
+        # 可视化设置组
+        viz_group = QGroupBox("可视化设置")
+        viz_layout = QFormLayout(viz_group)
+        
+        self.show_rays_check = QCheckBox("显示光线")
+        self.show_rays_check.setChecked
